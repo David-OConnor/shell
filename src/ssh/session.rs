@@ -28,7 +28,7 @@
 
 use std::{
     fmt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc as std_mpsc},
     time::Duration,
 };
@@ -95,6 +95,8 @@ pub struct ConnectRequest {
     /// Tried first when given. Without one, only SSH keys (from an agent, or
     /// `~/.ssh/id_*` without a passphrase) are tried.
     pub password: Option<String>,
+    /// A key file to log in with (`ssh -i`), tried before anything else.
+    pub identity: Option<PathBuf>,
     /// The terminal size to start the remote PTY at.
     pub cols: u16,
     pub rows: u16,
@@ -246,7 +248,7 @@ pub fn connect(req: ConnectRequest, waker: Waker) -> Connecting {
             Some(rt)
         }
         Err(e) => {
-            let _ = tx.send(Err(ConnectError::Other(format!("ssh: runtime: {e}"))));
+            let _ = tx.send(Err(ConnectError::Other(format!("runtime: {e}"))));
             None
         }
     };
@@ -283,7 +285,7 @@ impl Connecting {
             Ok(result) => Some(self.finish(result)),
             Err(std_mpsc::TryRecvError::Empty) => None,
             Err(std_mpsc::TryRecvError::Disconnected) => Some(Err(ConnectError::Other(
-                "ssh: the connection attempt ended unexpectedly".into(),
+                "the connection attempt ended unexpectedly".into(),
             ))),
         }
     }
@@ -294,7 +296,7 @@ impl Connecting {
             Ok(result) => Some(self.finish(result)),
             Err(std_mpsc::RecvTimeoutError::Timeout) => None,
             Err(std_mpsc::RecvTimeoutError::Disconnected) => Some(Err(ConnectError::Other(
-                "ssh: the connection attempt ended unexpectedly".into(),
+                "the connection attempt ended unexpectedly".into(),
             ))),
         }
     }
@@ -307,7 +309,7 @@ impl Connecting {
         let rt = self
             .rt
             .take()
-            .ok_or_else(|| ConnectError::Other("ssh: no runtime".into()))?;
+            .ok_or_else(|| ConnectError::Other("no runtime".into()))?;
         Ok(RemoteSession {
             rt: Some(rt),
             handle: Arc::new(parts.handle),
@@ -552,11 +554,14 @@ impl Drop for RemoteSession {
 }
 
 fn other(e: russh::Error) -> ConnectError {
-    ConnectError::Other(format!("ssh: {e}"))
+    ConnectError::Other(e.to_string())
 }
 
 /// Connect, log in, and start the shell. Runs on the session's runtime.
 async fn establish(req: ConnectRequest, waker: Waker) -> Result<Parts, ConnectError> {
+    // A bad key file fails before any network work.
+    let identity = req.identity.as_deref().map(load_identity).transpose()?;
+
     let config = Arc::new(client::Config {
         // Idle sessions stay up, as with OpenSSH; keepalives notice a dead
         // connection instead.
@@ -575,17 +580,17 @@ async fn establish(req: ConnectRequest, waker: Waker) -> Result<Parts, ConnectEr
     .await
     {
         Err(_) => return Err(ConnectError::Timeout),
-        Ok(Err(e)) => return Err(ConnectError::Network(format!("ssh: {e}"))),
+        Ok(Err(e)) => return Err(ConnectError::Network(e.to_string())),
         Ok(Ok(handle)) => handle,
     };
 
     match timeout(
         AUTH_TIMEOUT,
-        authenticate(&mut handle, &req.user, req.password.as_deref()),
+        authenticate(&mut handle, &req.user, req.password.as_deref(), identity),
     )
     .await
     {
-        Err(_) => return Err(ConnectError::Other("ssh: timed out logging in".into())),
+        Err(_) => return Err(ConnectError::Other("timed out logging in".into())),
         Ok(result) => result?,
     }
 
@@ -594,16 +599,22 @@ async fn establish(req: ConnectRequest, waker: Waker) -> Result<Parts, ConnectEr
         open_shell(handle, req.cols.max(1), req.rows.max(1), waker),
     )
     .await
-    .map_err(|_| ConnectError::Other("ssh: timed out starting the remote shell".into()))?
+    .map_err(|_| ConnectError::Other("timed out starting the remote shell".into()))?
 }
 
-/// Log in: the password when we have one, then any SSH agent's keys, then
-/// unencrypted keys in `~/.ssh`.
+/// Log in: the `-i` key when given, the password when we have one, then any
+/// SSH agent's keys, then unencrypted keys in `~/.ssh`.
 async fn authenticate(
     handle: &mut Handle<Handler>,
     user: &str,
     password: Option<&str>,
+    identity: Option<keys::PrivateKey>,
 ) -> Result<(), ConnectError> {
+    if let Some(key) = identity
+        && try_key(handle, user, key).await?
+    {
+        return Ok(());
+    }
     if let Some(password) = password
         && try_password(handle, user, password).await?
     {
@@ -748,18 +759,40 @@ async fn try_key_files(handle: &mut Handle<Handler>, user: &str) -> Result<bool,
         let Ok(key) = keys::load_secret_key(dir.join(name), None) else {
             continue;
         };
-        let hash = rsa_hash(handle, key.algorithm()).await;
-        let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-        if handle
-            .authenticate_publickey(user, key)
-            .await
-            .map_err(other)?
-            .success()
-        {
+        if try_key(handle, user, key).await? {
             return Ok(true);
         }
     }
+
     Ok(false)
+}
+
+async fn try_key(
+    handle: &mut Handle<Handler>,
+    user: &str,
+    key: keys::PrivateKey,
+) -> Result<bool, ConnectError> {
+    let hash = rsa_hash(handle, key.algorithm()).await;
+    let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+    let result = handle
+        .authenticate_publickey(user, key)
+        .await
+        .map_err(other)?;
+
+    Ok(result.success())
+}
+
+/// Read `ssh -i`'s key file. Only keys without a passphrase load.
+fn load_identity(path: &Path) -> Result<keys::PrivateKey, ConnectError> {
+    keys::load_secret_key(path, None).map_err(|e| {
+        let why = match e {
+            keys::Error::KeyIsEncrypted => {
+                "it has a passphrase; add it to an SSH agent (`ssh-add`) instead".to_string()
+            }
+            e => e.to_string(),
+        };
+        ConnectError::Other(format!("key {}: {why}", path.display()))
+    })
 }
 
 /// `~/.ssh`. `HOME` wins over `USERPROFILE` where both are set, as for

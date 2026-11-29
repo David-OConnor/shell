@@ -12,7 +12,10 @@
 //! in (from the OS keyring; see [secrets]), and SSH keys are read from an
 //! agent or `~/.ssh` as needed.
 
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     RemoteTerminal,
@@ -30,27 +33,153 @@ pub use session::{
     no_waker,
 };
 
-/// Resolve the argument to `ssh` into a concrete `(host, port, user)`: either a
-/// saved-remote index, or a freeform `[user@]host[:port]` spec. Prints a usage
-/// / error message and returns `None` on failure.
-pub fn resolve_ssh_target(state: &State, args: &str) -> Option<(String, u16, String)> {
+pub const SSH_USAGE: &str =
+    "usage: ssh [-i key] [-p port] [-l user] [user@]host[:port] [port]  |  ssh <saved-index>";
+
+/// Where `ssh` connects.
+pub struct SshTarget {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// `-i`'s key file.
+    pub identity: Option<PathBuf>,
+}
+
+/// Parse `ssh`'s arguments: `[-i key] [-p port] [-l user] [user@]host[:port]
+/// [port]`, options in any order. `-p` and `-l` win over the target's `:port`
+/// and `user@`; a trailing port wins over both. A relative key path is from
+/// `cwd`.
+pub fn parse_ssh_args(args: &str, home: Option<&Path>, cwd: &Path) -> Result<SshTarget, String> {
+    let mut words = split_args(args).into_iter();
+    let (mut dest, mut port_arg) = (None, None);
+    let (mut identity, mut port_flag, mut user_flag) = (None, None, None);
+
+    while let Some(word) = words.next() {
+        let mut flag = word.chars();
+        let opt = match (flag.next(), flag.next()) {
+            (Some('-'), Some(opt)) => opt,
+            _ => {
+                if dest.is_none() {
+                    dest = Some(word);
+                } else if port_arg.is_none() {
+                    port_arg = Some(parse_port(&word)?);
+                } else {
+                    return Err(format!("unexpected argument `{word}`"));
+                }
+                continue;
+            }
+        };
+        if !matches!(opt, 'i' | 'p' | 'l') {
+            return Err(format!("unsupported option -{opt}"));
+        }
+
+        // `-p 22` or `-p22`.
+        let value = match flag.as_str() {
+            "" => words
+                .next()
+                .ok_or_else(|| format!("option -{opt} needs a value"))?,
+            inline => inline.to_string(),
+        };
+        match opt {
+            'i' => identity = Some(key_path(&value, home, cwd)),
+            'p' => port_flag = Some(parse_port(&value)?),
+            _ => user_flag = Some(value),
+        }
+    }
+
+    let Some(dest) = dest else {
+        return Err(SSH_USAGE.to_string());
+    };
+    let (host, port, user) = parse_remote_spec(&dest);
+    if host.is_empty() {
+        return Err(format!("no host in `{dest}`"));
+    }
+
+    Ok(SshTarget {
+        host,
+        port: port_arg.or(port_flag).unwrap_or(port),
+        user: user_flag.unwrap_or(user),
+        identity,
+    })
+}
+
+fn parse_port(s: &str) -> Result<u16, String> {
+    s.parse().map_err(|_| format!("invalid port `{s}`"))
+}
+
+/// `~/…` is from `home`; other relative paths from `cwd`.
+fn key_path(arg: &str, home: Option<&Path>, cwd: &Path) -> PathBuf {
+    let from_home = arg.strip_prefix("~/").or_else(|| arg.strip_prefix("~\\"));
+    match (from_home, home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => cwd.join(arg),
+    }
+}
+
+/// Split on whitespace, keeping quoted (`"…"` or `'…'`) runs together. No
+/// escapes, so Windows paths keep their backslashes.
+fn split_args(args: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote = None;
+
+    for c in args.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                in_word = true;
+            }
+            None if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            None => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+
+    words
+}
+
+/// Resolve the argument to `ssh`: either a saved-remote index, or what
+/// [parse_ssh_args] takes. Prints a usage / error message and returns `None`
+/// on failure.
+pub fn resolve_ssh_target(state: &State, args: &str) -> Option<SshTarget> {
     let args = args.trim();
     if args.is_empty() {
-        eprintln!("ssh: usage: ssh [user@]host [port]  |  ssh <saved-index>  (see `remote list`)");
+        eprintln!("ssh: {SSH_USAGE}  (see `remote list`)");
         return None;
     }
+
     // A bare number selects a saved remote by its `remote list` index.
     if let Ok(idx) = args.parse::<usize>() {
         let resolved = state.remote_terminals.lock().ok().and_then(|l| {
-            l.get(idx)
-                .map(|r| (r.host.clone(), r.port, r.username.clone()))
+            l.get(idx).map(|r| SshTarget {
+                host: r.host.clone(),
+                port: r.port,
+                user: r.username.clone(),
+                identity: None,
+            })
         });
         if resolved.is_none() {
             eprintln!("ssh: no saved remote at index {idx} (see `remote list`)");
         }
         return resolved;
     }
-    Some(parse_remote_spec(args))
+
+    parse_ssh_args(args, state.home.as_deref(), &state.cwd)
+        .map_err(|e| eprintln!("ssh: {e}"))
+        .ok()
 }
 
 /// Dedupe-record a remote into the saved list (newest last), mirroring
@@ -66,12 +195,18 @@ pub fn record_remote(state: &State, host: &str, port: u16, user: &str) {
     }
 }
 
-/// `ssh [user@]host [port]` / `ssh <index>` — connect and enter a remote
-/// session. SSH keys (an agent's, or `~/.ssh/id_*`) are tried, and the
-/// keyring's saved password; failing those we ask for a password, and save it
-/// once it has worked.
+/// `ssh [-i key] [user@]host [port]` / `ssh <index>` — connect and enter a
+/// remote session. The `-i` key, SSH keys (an agent's, or `~/.ssh/id_*`), and
+/// the keyring's saved password are tried; failing those we ask for a
+/// password, and save it once it has worked.
 pub fn cmd_ssh(state: &mut State, state_path: &Path, args: &str) {
-    let Some((host, port, user)) = resolve_ssh_target(state, args) else {
+    let Some(SshTarget {
+        host,
+        port,
+        user,
+        identity,
+    }) = resolve_ssh_target(state, args)
+    else {
         return;
     };
 
@@ -86,6 +221,7 @@ pub fn cmd_ssh(state: &mut State, state_path: &Path, args: &str) {
             port,
             user: user.clone(),
             password: password.clone(),
+            identity: identity.clone(),
             cols,
             rows,
         };

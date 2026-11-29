@@ -77,7 +77,7 @@ pub(crate) fn terminal_size() -> (u16, u16) {
 
 /// Wait for a connection attempt, which Ctrl+C or Esc cancels.
 pub(crate) fn wait_connect(mut connecting: Connecting) -> Result<RemoteSession, ConnectError> {
-    let _raw = RawMode::new().map_err(|e| ConnectError::Other(format!("ssh: {e}")))?;
+    let _raw = RawMode::new().map_err(|e| ConnectError::Other(e.to_string()))?;
     loop {
         if let Some(result) = connecting.poll_timeout(Duration::from_millis(50)) {
             return result;
