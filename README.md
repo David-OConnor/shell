@@ -130,8 +130,7 @@ stash pop                // git stash pop
 ```
 
 ### Cloning from common roots
-When you clone a repo by its full URL, Shell saves the URL's root: everything before the repo name. After that,
-`clone` (or `git clone`) followed by just a repo name clones it from that root:
+Shell saves the part of a repository URL before the repo name. With `clone <name>` or `git clone <name>`, it tries your saved roots in order until a clone succeeds. Use Peregrine’s Git panel to add, edit, remove or reorder roots.
 
 ```shell
 clone https://github.com/david-oconnor/shell    // Clones, and saves https://github.com/david-oconnor
@@ -139,14 +138,10 @@ clone lin_alg                                   // git clone https://github.com/
 git clone -b main graphics                      // git clone -b main https://github.com/david-oconnor/graphics
 ```
 
-The full command is printed before it runs, so you can see which URL was used. SSH addresses work the same way:
-cloning `git@github.com:david-oconnor/shell.git` saves `git@github.com:david-oconnor`.
+Shell prints the expanded command before running it. SSH addresses work too. Cloning `git@github.com:david-oconnor/shell.git` saves `git@github.com:david-oconnor`.
 
-- A root is saved only when the clone succeeds, so a mistyped URL isn't remembered.
-- Several roots can be saved; a bare name uses the one you cloned from most recently. Cloning from a full URL again
-  makes its root the most recent.
-- Tab completes the repo name: `clone lin` + Tab gives `clone https://github.com/david-oconnor/lin`. With nothing
-  typed after `clone`, or the start of a URL, Tab lists your saved roots instead, so you can pick a different one.
+- A successful clone by full URL adds a new root at the bottom. Existing roots keep their order.
+- Tab expands a bare name using the first root. After `clone ` or a partial URL, Tab lists matching roots in search order.
 - Only bare names are expanded. URLs, paths like `../repo`, and names that match a directory in the current folder
   (a local repo you're cloning) run unchanged.
 - URLs containing a password, e.g. `https://user:token@github.com/...`, are never saved.

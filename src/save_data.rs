@@ -68,9 +68,7 @@ pub struct LoadedState {
     pub recent_dirs: Vec<RecentDir>,
     pub history: Vec<HistoryItem>,
     pub remote_terminals: Vec<RemoteTerminal>,
-    /// Roots of repos cloned by full URL, oldest first; see [State::clone_roots].
-    ///
-    /// [State::clone_roots]: crate::state::State::clone_roots
+    /// Git clone roots in search order.
     pub clone_roots: Vec<String>,
     /// The GUI tabs that were open when the file was last written. `paths`
     /// is empty when the file has no `OPEN_TAB` lines (predates the feature
@@ -212,12 +210,22 @@ fn merge(base: &mut Shared, ours: &mut Ours, theirs: Shared) -> bool {
         &theirs.remote_terminals,
         |r| (r.host.clone(), r.port, r.username.clone()),
     );
-    let clone_roots = merge_list(
-        &base.clone_roots,
-        ours.clone_roots,
-        &theirs.clone_roots,
-        |r| r.clone(),
-    );
+    // A CLI may have learned new roots while the GUI reordered its list.
+    let clone_roots =
+        if let Some(added) = theirs.clone_roots.strip_prefix(base.clone_roots.as_slice()) {
+            for root in added {
+                crate::record_clone_root(ours.clone_roots, root.clone());
+            }
+
+            !added.is_empty()
+        } else {
+            merge_list(
+                &base.clone_roots,
+                ours.clone_roots,
+                &theirs.clone_roots,
+                |r| r.clone(),
+            )
+        };
 
     // Both sides may have visited a dir or rerun a command: keep the latest.
     if recent_dirs {
@@ -556,8 +564,8 @@ pub fn load_state(path: &Path) -> io::Result<LoadedState> {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix(CLONE_ROOT_TAG) {
-            let root = rest.trim_end();
-            if !root.is_empty() {
+            let root = rest.trim().trim_end_matches('/');
+            if !root.is_empty() && !clone_roots.iter().any(|r| r == root) {
                 clone_roots.push(root.to_string());
             }
             continue;

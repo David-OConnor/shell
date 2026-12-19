@@ -426,14 +426,14 @@ pub struct Expanded {
 /// Apply every text-level rewrite the shell does to a typed command line
 /// before running it, in order:
 /// - git/cargo shorthands ([expand_alias]): `pull` -> `git pull`, `run` -> `cargo run`
-/// - `git clone <name>` -> `git clone <clone_root>/<name>` ([expand_clone])
+/// - `git clone <name>` tries the saved roots in order ([expand_clone])
 /// - `python`/`pip` -> the cwd's virtualenv copy, when it has one
 ///
 /// Both frontends call this, so a new shorthand added here works in the CLI
 /// and the GUI alike. `local_cwd` is the working directory when the command
 /// runs locally, or `None` over SSH: the remote has no local dir to check for
 /// a same-named repo, and no local venv applies there.
-pub fn expand_input(input: &str, clone_root: Option<&str>, local_cwd: Option<&Path>) -> Expanded {
+pub fn expand_input(input: &str, clone_roots: &[String], local_cwd: Option<&Path>) -> Expanded {
     let input = input.trim();
     let (cmd, args) = match input.find(char::is_whitespace) {
         Some(i) => (&input[..i], input[i..].trim()),
@@ -443,9 +443,7 @@ pub fn expand_input(input: &str, clone_root: Option<&str>, local_cwd: Option<&Pa
     let aliased = expand_alias(cmd, args);
     let line = aliased.as_deref().unwrap_or(input);
 
-    if let Some(root) = clone_root
-        && let Some(cloned) = expand_clone(line, root, local_cwd)
-    {
+    if let Some(cloned) = expand_clone(line, clone_roots, local_cwd) {
         return Expanded {
             line: cloned,
             echo: true,
@@ -470,6 +468,16 @@ pub fn expand_input(input: &str, clone_root: Option<&str>, local_cwd: Option<&Pa
         line: line.to_owned(),
         echo: false,
     }
+}
+
+fn expand_cli(state: &State, input: &str, local_cwd: Option<&Path>) -> Expanded {
+    let roots = state.clone_roots.lock().ok();
+
+    expand_input(
+        input,
+        roots.as_deref().map_or(&[], Vec::as_slice),
+        local_cwd,
+    )
 }
 
 /// Runs one command line. Returns false if the shell should exit.
@@ -546,12 +554,7 @@ pub fn run_command(state: &mut State, state_path: &Path, input: &str) -> bool {
                         println!("> {text}  (in {})", dir.display());
                         // Expand shorthands (`run`, `pull`, …) so they work
                         // here too; the system shell has never heard of them.
-                        let root = state
-                            .clone_roots
-                            .lock()
-                            .ok()
-                            .and_then(|r| r.last().cloned());
-                        let text = expand_input(&text, root.as_deref(), Some(&dir)).line;
+                        let text = expand_cli(state, &text, Some(&dir)).line;
                         let result = if cfg!(windows) {
                             Command::new("pwsh")
                                 .args(["-NoProfile", "-NoLogo", "-Command", &text])
@@ -596,16 +599,11 @@ pub fn run_command(state: &mut State, state_path: &Path, input: &str) -> bool {
     // the user typed. Done before the SSH branch so the remote, which has
     // never heard of `pull`, receives the full command.
     let local_cwd = state.active_remote.is_none().then_some(state.cwd.as_path());
-    let newest_root = state
-        .clone_roots
-        .lock()
-        .ok()
-        .and_then(|r| r.last().cloned());
-    let expanded = expand_input(input, newest_root.as_deref(), local_cwd);
+    let expanded = expand_cli(state, input, local_cwd);
+
     if expanded.echo {
         println!("> {}", expanded.line);
     }
-    let input = expanded.line.as_str();
 
     // While an SSH session is live, typed commands run in the remote shell,
     // which keeps its state (cwd, env) between them, and gets the terminal
@@ -670,7 +668,7 @@ pub fn run_command(state: &mut State, state_path: &Path, input: &str) -> bool {
                 eprintln!("rust: only runs locally; disconnect first");
                 return true;
             }
-            _ => Some(input.to_string()),
+            _ => Some(expanded.line),
         };
 
         if let Some(command) = remote_cmd {
@@ -868,16 +866,15 @@ pub fn run_command(state: &mut State, state_path: &Path, input: &str) -> bool {
         // application from). Shorthands, including venv `python`/`pip`, were
         // already rewritten by [expand_input] above.
         _ => {
-            // A successful clone from a full URL saves the URL's root, so later
-            // clones from the same place need only the repo name. Only on
-            // success, so a mistyped URL isn't saved.
-            if run_passthrough(input)
+            if run_passthrough(&expanded.line)
                 && let Some(root) = clone_root(input)
+                && state
+                    .clone_roots
+                    .lock()
+                    .is_ok_and(|mut roots| record_clone_root(&mut roots, root))
+                && let Err(e) = state.save(state_path)
             {
-                record_clone_root(&state.clone_roots, &root);
-                if let Err(e) = state.save(state_path) {
-                    eprintln!("warning: failed to save state: {e}");
-                }
+                eprintln!("warning: failed to save state: {e}");
             }
         }
     }
@@ -1108,7 +1105,7 @@ pub fn shelp_text(frontend: Frontend) -> String {
         ),
         (
             "clone <name>",
-            "Clone <root>/<name>, where <root> is saved from your last clone by full URL",
+            "Try saved Git roots in order. Full URL clones add new roots on success",
         ),
         (
             "run, build, fmt",

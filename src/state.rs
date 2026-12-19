@@ -32,9 +32,7 @@ pub struct State {
     /// Paths we've execute commands from. Works in a similar way to bookmarks.
     pub recent_dirs: Arc<Mutex<Vec<RecentDir>>>,
     pub remote_terminals: Arc<Mutex<Vec<RemoteTerminal>>>,
-    /// Roots of repos cloned by full URL, e.g. `https://github.com/david-oconnor`,
-    /// oldest first. `clone <name>` expands to `git clone <newest root>/<name>`;
-    /// see [crate::git::expand_clone]. Shared with the Tab completer.
+    /// Git clone roots in search order, shared with the Tab completer.
     pub clone_roots: Arc<Mutex<Vec<String>>>,
     /// In the current dir. Note persistent, unlike some of our other lists.
     /// Currently unused in this application; TBD. (The GUI keeps its own copy
@@ -506,14 +504,15 @@ pub fn record_recent_dir(recent: &Arc<Mutex<Vec<RecentDir>>>, cwd: &Path) {
     }
 }
 
-/// Record `root` (see [crate::git::clone_root]) as the newest clone root. An
-/// existing copy is removed first, so the list stays deduped with the most
-/// recently used root last; that's the one bare-name clones expand with.
-pub fn record_clone_root(roots: &Arc<Mutex<Vec<String>>>, root: &str) {
-    if let Ok(mut list) = roots.lock() {
-        list.retain(|r| r != root);
-        list.push(root.to_string());
+/// Append a newly learned root without changing the user's priorities.
+pub fn record_clone_root(roots: &mut Vec<String>, root: String) -> bool {
+    if roots.contains(&root) {
+        return false;
     }
+
+    roots.push(root);
+
+    true
 }
 
 /// Record a command in the history. Any older entry with the same text *and*

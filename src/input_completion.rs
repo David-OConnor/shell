@@ -678,13 +678,7 @@ fn command_path_scored(
     Some((word_start, scored_paths(word, cwd, home, false)))
 }
 
-/// Complete the repository argument of `git clone` / `clone` from the saved
-/// clone roots (oldest first; see [crate::state::State::clone_roots]). A bare repo
-/// name completes to the newest root, e.g. `clone shell` →
-/// `clone https://github.com/david-oconnor/shell`. An empty argument, or the
-/// start of a root, completes to the matching roots with a trailing `/`,
-/// newest first, so a different root can be picked before typing the name.
-/// Returns `None` when the word under the cursor isn't the repository.
+/// Complete a bare name from the first root, or list matching roots in search order.
 pub fn complete_clone_url(line: &str, pos: usize, roots: &[String]) -> Option<CompletionResult> {
     if roots.is_empty() || pos > line.len() || !line.is_char_boundary(pos) {
         return None;
@@ -700,9 +694,9 @@ pub fn complete_clone_url(line: &str, pos: usize, roots: &[String]) -> Option<Co
     }
 
     let typed = word.to_lowercase();
+    let mut roots = roots.iter().filter_map(|r| git::normalize_clone_root(r));
     let mut candidates: Vec<CompletionCandidate> = roots
-        .iter()
-        .rev()
+        .clone()
         .filter(|root| root.to_lowercase().starts_with(&typed))
         .map(|root| format!("{root}/"))
         .map(|url| CompletionCandidate {
@@ -712,9 +706,9 @@ pub fn complete_clone_url(line: &str, pos: usize, roots: &[String]) -> Option<Co
         .collect();
     if candidates.is_empty()
         && git::is_bare_repo_name(word)
-        && let Some(newest) = roots.last()
+        && let Some(first) = roots.next()
     {
-        let url = format!("{newest}/{word}");
+        let url = format!("{first}/{word}");
         candidates.push(CompletionCandidate {
             display: url.clone(),
             replacement: url,

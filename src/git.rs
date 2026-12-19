@@ -1,6 +1,5 @@
 //! Basic git integration: For `sync`, displaying info about the current branch
-//! if in a folder which contains a repo, and cloning by bare repo name from a
-//! saved root (`clone shell` → `git clone https://github.com/david-oconnor/shell`).
+//! if in a folder which contains a repo, and cloning by name from saved roots.
 
 use std::path::Path;
 
@@ -103,13 +102,57 @@ pub(crate) fn clone_repo_index(words: &[&str]) -> Option<usize> {
     Some(i)
 }
 
-/// The repository argument of a `git clone` (or `clone`) command line, with
-/// its byte offset in `line`.
-fn clone_repo_arg(line: &str) -> Option<(usize, &str)> {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    let word = *words.get(clone_repo_index(&words)?)?;
-    // `word` is a slice of `line`, so the pointer difference is its offset.
-    Some((word.as_ptr() as usize - line.as_ptr() as usize, word))
+struct CloneCommand<'a> {
+    prefix: &'a str,
+    repo: &'a str,
+    args: &'a str,
+    rest: &'a str,
+}
+
+/// Split off subsequent commands so only the clone is retried.
+fn clone_command(line: &str) -> Option<CloneCommand<'_>> {
+    if !line.starts_with("git") && !line.starts_with("clone") {
+        return None;
+    }
+
+    let mut words = Vec::new();
+    let mut start = 0;
+    let mut end = line.len();
+    let mut quote = None;
+
+    for (i, c) in line.char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if matches!(c, ';' | '&' | '|' | '\n') || (i == start && c == '#') {
+            end = i;
+            break;
+        } else if c.is_whitespace() {
+            if i > start {
+                words.push(&line[start..i]);
+            }
+            start = i + c.len_utf8();
+        }
+    }
+
+    if start < end {
+        words.push(&line[start..end]);
+    }
+
+    let repo = *words.get(clone_repo_index(&words)?)?;
+    let start = repo.as_ptr() as usize - line.as_ptr() as usize;
+
+    let args = line[start + repo.len()..end].trim_end();
+
+    Some(CloneCommand {
+        prefix: &line[..start],
+        repo,
+        args,
+        rest: &line[start + repo.len() + args.len()..],
+    })
 }
 
 /// True for a bare repository name like `shell` or `my-project.git`: one that
@@ -122,30 +165,45 @@ pub(crate) fn is_bare_repo_name(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// The root of a full repository URL: everything before its last path
-/// segment, e.g. `https://github.com/david-oconnor` for
-/// `https://github.com/david-oconnor/shell.git`. Handles `scheme://` URLs and
-/// scp-style SSH addresses (`git@github.com:david-oconnor/shell.git`).
-///
-/// `None` for anything else: bare names, local paths, an address with no path
-/// before the repo name (`git@github.com:shell.git`), or a URL carrying a
-/// password (`https://user:token@…`), which mustn't be written to the state
-/// file.
-fn url_root(url: &str) -> Option<&str> {
+/// A single shell-safe prefix without a trailing slash or embedded password.
+pub fn normalize_clone_root(root: &str) -> Option<&str> {
+    let root = root.trim().trim_end_matches('/');
+
+    if root.is_empty()
+        || root.starts_with(['-', '@'])
+        || root.ends_with(':')
+        || root.contains("::")
+        || !root
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-._~:/@+%=".contains(c))
+    {
+        return None;
+    }
+
+    if let Some((scheme, rest)) = root.split_once("://") {
+        let authority = rest.split('/').next()?;
+
+        if scheme.is_empty()
+            || (authority.is_empty() && scheme != "file")
+            || authority
+                .rsplit_once('@')
+                .is_some_and(|(user, _)| user.contains(':'))
+        {
+            return None;
+        }
+    }
+
+    Some(root)
+}
+
+/// Learn roots only from full URLs and scp-style SSH addresses.
+pub fn clone_root(line: &str) -> Option<String> {
+    let url = clone_command(line)?.repo;
     let url = url.trim_matches(['"', '\'']).trim_end_matches('/');
 
     // Byte index where the URL's path starts; the root must end at or after it.
     let path_start = if let Some(i) = url.find("://") {
-        let authority_start = i + 3;
-        let authority_len = url[authority_start..].find('/')?;
-        let authority = &url[authority_start..authority_start + authority_len];
-        if authority
-            .rsplit_once('@')
-            .is_some_and(|(userinfo, _)| userinfo.contains(':'))
-        {
-            return None;
-        }
-        authority_start + authority_len
+        i + 3
     } else {
         // scp-style `[user@]host:path`. As in git, a slash before the first
         // colon makes it a local path, as does a one-letter host (a Windows
@@ -154,32 +212,66 @@ fn url_root(url: &str) -> Option<&str> {
         if colon < 2 || url[..colon].contains(['/', '\\']) {
             return None;
         }
+
         colon + 1
     };
 
     let slash = url.rfind('/')?;
-    (slash >= path_start).then(|| &url[..slash])
+
+    if slash < path_start {
+        return None;
+    }
+
+    normalize_clone_root(&url[..slash]).map(str::to_owned)
 }
 
-/// The root of the full URL a `git clone` command line clones from (see
-/// [url_root]), to save so later clones from the same place need only the
-/// repo name. `None` when the line isn't a clone of a full URL.
-pub fn clone_root(line: &str) -> Option<String> {
-    let (_, url) = clone_repo_arg(line)?;
-    url_root(url).map(str::to_owned)
-}
+/// Try each root in order. Both PowerShell 7 and sh stop at the first success.
+pub fn expand_clone(line: &str, roots: &[String], cwd: Option<&Path>) -> Option<String> {
+    if roots.is_empty() {
+        return None;
+    }
 
-/// Expand a `git clone <name>` (or `clone <name>`) command line, where `<name>`
-/// is a bare repository name, to clone `<root>/<name>` instead. Other
-/// arguments are kept as typed. When `cwd` holds a directory named `<name>`,
-/// that's a local repository to clone, so the line is left alone. `None` when
-/// nothing changes.
-pub fn expand_clone(line: &str, root: &str, cwd: Option<&Path>) -> Option<String> {
-    let (start, name) = clone_repo_arg(line)?;
+    let CloneCommand {
+        prefix,
+        repo: name,
+        args,
+        rest,
+    } = clone_command(line)?;
+
     if !is_bare_repo_name(name) || cwd.is_some_and(|d| d.join(name).exists()) {
         return None;
     }
-    let mut out = line.to_string();
-    out.replace_range(start..start + name.len(), &format!("{root}/{name}"));
+
+    let mut roots = roots
+        .iter()
+        .filter_map(|r| normalize_clone_root(r))
+        .peekable();
+    let mut out = String::new();
+
+    while let Some(root) = roots.next() {
+        if !out.is_empty() {
+            out.push_str(" || ");
+        }
+
+        // Missing private repos can prompt for credentials before Git tries the next host.
+        if roots.peek().is_some() && (root.starts_with("https://") || root.starts_with("http://")) {
+            out.push_str("git -c credential.interactive=false ");
+            out.push_str(prefix.strip_prefix("git").unwrap_or(prefix).trim_start());
+        } else {
+            out.push_str(prefix);
+        }
+
+        out.push_str(root);
+        out.push('/');
+        out.push_str(name);
+        out.push_str(args);
+    }
+
+    if out.is_empty() {
+        return None;
+    }
+
+    out.push_str(rest);
+
     Some(out)
 }

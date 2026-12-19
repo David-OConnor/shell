@@ -15,7 +15,9 @@ mod util;
 
 pub use cargo_targets::{TargetDir, delete_targets, dir_size, find_targets};
 pub use common_dirs::folder_key_dirs;
-pub use git::{BRANCH_PREFIX, clone_root, current_branch, expand_clone, truncate_branch};
+pub use git::{
+    BRANCH_PREFIX, clone_root, current_branch, expand_clone, normalize_clone_root, truncate_branch,
+};
 pub use input_completion::{
     CompletionCandidate, CompletionResult, CompletionSources, HintCache, InputHint,
     apply_completion, complete_cd_path, complete_clone_url, complete_command_path, complete_input,
