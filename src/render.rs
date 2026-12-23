@@ -8,7 +8,7 @@ use std::{
 };
 
 use rustyline::highlight::Highlighter;
-use shell::{DISP_PAGE_LEN, RecentDir, render_page};
+use shell::{DISP_PAGE_LEN, RecentPath, render_page};
 
 use crate::{BRANCH_PREFIX, CD_PREFIX, HIS_PREFIX, ShellHelper, VENV_PREFIX};
 
@@ -61,7 +61,7 @@ pub fn render_word(out: &mut String, text: &str, color: &str) {
 }
 
 pub fn render_recent_dirs(
-    recent: &[RecentDir],
+    recent: &[RecentPath],
     bookmarks: &[PathBuf],
     home: Option<&Path>,
     page: usize,

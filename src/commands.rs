@@ -23,7 +23,7 @@ use std::{
 };
 
 use crate::{
-    DirList, RecentDir, clone_root, expand_clone, find_bookmark, find_history_index,
+    DirList, RecentPath, clone_root, expand_clone, find_bookmark, find_history_index,
     path_from_args, quiet_command, record_clone_root, remove_saved_dir, resolve_cd, resolve_root,
     ssh, stale_dir_list,
     state::State,
@@ -803,7 +803,7 @@ pub fn run_command(state: &mut State, state_path: &Path, input: &str) -> bool {
                 let recent = state.recent_dirs.lock();
                 let bookmark_slice: &[PathBuf] =
                     bookmarks.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
-                let recent_slice: &[RecentDir] =
+                let recent_slice: &[RecentPath] =
                     recent.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
                 let resolved = resolve_cd(
                     state.home.as_deref(),
@@ -1082,6 +1082,20 @@ pub fn shelp_text(frontend: Frontend) -> String {
             "Re-run the newest matching command in this directory",
         ),
     ];
+    if !cli {
+        let at = commands
+            .iter()
+            .position(|(c, _)| *c == "cat <file>")
+            .map_or(commands.len(), |i| i + 1);
+        let files = [
+            (
+                "view <file>",
+                "Open a file in the viewer. Takes a path, or part of a bookmarked or recent file's name or path",
+            ),
+            ("edit <file>", "As `view`, in edit mode"),
+        ];
+        commands.splice(at..at, files);
+    }
     commands.push((
         "his p<page>",
         "Show a page of history; page 1 is the newest",

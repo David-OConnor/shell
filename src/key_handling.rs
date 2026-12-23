@@ -8,7 +8,7 @@ use std::{
 use rustyline::{Cmd, ConditionalEventHandler, Event, EventContext, Movement, RepeatCount};
 use shell::{
     HintCache,
-    state::{HistoryItem, RecentDir},
+    state::{HistoryItem, RecentPath},
 };
 
 use crate::{CliNav, NavAxis, render};
@@ -16,7 +16,7 @@ use crate::{CliNav, NavAxis, render};
 /// Rustyline key handler bound to one of the four arrow keys.
 pub(crate) struct ArrowHandler {
     pub(crate) history: Arc<Mutex<Vec<HistoryItem>>>,
-    pub(crate) recent_dirs: Arc<Mutex<Vec<RecentDir>>>,
+    pub(crate) recent_dirs: Arc<Mutex<Vec<RecentPath>>>,
     pub(crate) home: Option<PathBuf>,
     pub(crate) nav: Arc<Mutex<CliNav>>,
     pub(crate) axis: NavAxis,

@@ -12,9 +12,9 @@ use std::{
 
 use crate::{
     common_dirs::common_dirs,
-    input_completion::cd_completion_target,
+    input_completion::{SavedFiles, cd_completion_target, file_completion_target},
     python::venv_python,
-    state::{BrowserFile, HistoryItem, RecentDir},
+    state::{BrowserFile, HistoryItem, RecentPath},
 };
 
 /// Horizontal rule framing the paginated lists (history, recent dirs,
@@ -181,7 +181,11 @@ pub fn find_bookmark(bookmarks: &[PathBuf], query: &str) -> Option<PathBuf> {
 /// [common_dirs]), then a recent dir with `query` anywhere in its path. A
 /// standard directory's name beats a recent dir matched only by its path, so
 /// `cd appdata` reaches `~/AppData` rather than some recent dir inside it.
-pub fn find_cd_fallback(recent: &[RecentDir], home: Option<&Path>, query: &str) -> Option<PathBuf> {
+pub fn find_cd_fallback(
+    recent: &[RecentPath],
+    home: Option<&Path>,
+    query: &str,
+) -> Option<PathBuf> {
     // Most recent first, so it wins ties.
     let recent_hit = ranked_path_match(recent.iter().rev().map(|r| r.path.as_path()), query, true);
     if let Some(((tier, _), p)) = recent_hit
@@ -205,7 +209,7 @@ pub fn resolve_cd(
     home: Option<&Path>,
     cwd: &Path,
     bookmarks: &[PathBuf],
-    recent_dirs: &[RecentDir],
+    recent_dirs: &[RecentPath],
     args: &str,
 ) -> Result<PathBuf, String> {
     let target = path_from_args(home, cwd, bookmarks, args);
@@ -222,6 +226,20 @@ pub fn resolve_cd(
         Ok(found) => Ok(found.unwrap_or(target)),
         Err(names) => Err(format!("`{args}` could be any of: {}", names.join("   "))),
     }
+}
+
+/// The file `view <args>` or `edit <args>` opens when `args` isn't one as
+/// written: a bookmarked or recent file, wherever it is, or else the one file
+/// Tab would complete it to. `Err` names the files it could be when Tab finds
+/// several.
+pub fn find_file(
+    home: Option<&Path>,
+    cwd: &Path,
+    saved: SavedFiles,
+    args: &str,
+) -> Result<Option<PathBuf>, String> {
+    file_completion_target(args, cwd, home, saved)
+        .map_err(|names| format!("`{args}` could be any of: {}", names.join("   ")))
 }
 
 /// The nearest Git, Cargo or Python project containing `dir`, including
@@ -283,7 +301,7 @@ pub fn dir_missing(path: &Path) -> bool {
 
 /// Remove every recent dir that's gone from disk (see [dir_missing]).
 /// Returns the removed paths, oldest first.
-pub fn remove_missing_recent_dirs(recent_dirs: &mut Vec<RecentDir>) -> Vec<PathBuf> {
+pub fn remove_missing_recent_dirs(recent_dirs: &mut Vec<RecentPath>) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     recent_dirs.retain(|r| {
         let missing = dir_missing(&r.path);
@@ -302,7 +320,7 @@ pub fn stale_dir_list(
     target: &Path,
     from: DirList,
     bookmarks: &[PathBuf],
-    recent_dirs: &[RecentDir],
+    recent_dirs: &[RecentPath],
 ) -> Option<DirList> {
     if !dir_missing(target) {
         return None;
@@ -324,7 +342,7 @@ pub fn remove_saved_dir(
     list: DirList,
     path: &Path,
     bookmarks: &mut Vec<PathBuf>,
-    recent_dirs: &mut Vec<RecentDir>,
+    recent_dirs: &mut Vec<RecentPath>,
 ) -> bool {
     match list {
         DirList::RecentDirs => {
@@ -368,7 +386,7 @@ fn best_path_match<'a>(
 
 /// The [ranked_path_match] tier of a match found only in the full path, not
 /// the directory name.
-const PATH_TIER: u8 = 2;
+pub(crate) const PATH_TIER: u8 = 2;
 
 /// [best_path_match] with the winner's rank, `(tier, name length)`, lower
 /// being better. The full path is only searched when `whole_path` is set.
@@ -380,24 +398,54 @@ pub(crate) fn ranked_path_match<'a>(
 ) -> Option<((u8, usize), &'a Path)> {
     let needle = query.to_lowercase();
     paths
-        .filter_map(|p| {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let rank = if name.starts_with(&needle) {
-                (0, name.len())
-            } else if name.contains(&needle) {
-                (1, name.len())
-            } else if whole_path && p.to_string_lossy().to_lowercase().contains(&needle) {
-                (PATH_TIER, 0)
-            } else {
-                return None;
-            };
-            Some((rank, p))
-        })
+        .filter_map(|p| Some((path_rank(p, &needle, whole_path)?, p)))
         // `min_by_key` keeps the first of equal minimums.
         .min_by_key(|(rank, _)| *rank)
+}
+
+/// `path`'s rank for [ranked_path_match], if it matches `needle`, which is
+/// lowercase.
+fn path_rank(path: &Path, needle: &str, whole_path: bool) -> Option<(u8, usize)> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    if name.starts_with(needle) {
+        Some((0, name.len()))
+    } else if name.contains(needle) {
+        Some((1, name.len()))
+    } else if whole_path && path.to_string_lossy().to_lowercase().contains(needle) {
+        Some((PATH_TIER, 0))
+    } else {
+        None
+    }
+}
+
+/// The saved file that best matches `query`, with its [ranked_path_match]
+/// tier. Within a tier, bookmarks beat recent files, then shorter names win,
+/// then the newest. Files that are gone are skipped.
+pub(crate) fn saved_file_match<'a>(saved: SavedFiles<'a>, query: &str) -> Option<(u8, &'a Path)> {
+    let mut needle = query.to_lowercase();
+    if cfg!(windows) {
+        needle = needle.replace('/', "\\");
+    }
+
+    let bookmarks = saved.bookmarks.iter().rev().map(|p| (false, p.as_path()));
+    let recent = saved.recent.iter().rev().map(|r| (true, r.path.as_path()));
+    let mut hits: Vec<_> = bookmarks
+        .chain(recent)
+        .filter_map(|(recent, p)| {
+            let (tier, len) = path_rank(p, &needle, true)?;
+            Some(((tier, recent, len), p))
+        })
+        .collect();
+    // Stable, so the newest stays first among ties.
+    hits.sort_by_key(|(rank, _)| *rank);
+
+    hits.into_iter()
+        .find(|(_, p)| p.is_file())
+        .map(|((tier, ..), p)| (tier, p))
 }
 
 /// Build a [`Command`] that won't make Windows allocate a console window for

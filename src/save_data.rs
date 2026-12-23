@@ -1,5 +1,5 @@
-//! Persistent application state. Includes the bookmark list,
-//! the recent-directories list, command history, saved remote
+//! Persistent application state. Includes the bookmark and recent lists
+//! (of directories, and of files), command history, saved remote
 //! terminals, and git clone roots. A simple text format; easy to add new
 //! functionality without breaking existing files.
 //!
@@ -42,7 +42,7 @@ use std::{
 use jiff::Timestamp;
 
 use crate::state::{
-    ClipboardContent, ClipboardEntry, HistoryItem, OpenTabs, RecentDir, RemoteTerminal,
+    ClipboardContent, ClipboardEntry, HistoryItem, OpenTabs, RecentPath, RemoteTerminal,
     dedup_history,
 };
 
@@ -51,6 +51,8 @@ pub const FILENAME: &str = "shell_state.ss";
 const BOOKMARK_TAG: &str = "BM ";
 const BOOKMARK_ORDER_TAG: &str = "BM_ORDER ";
 const RECENT_DIR_TAG: &str = "REC_DIR ";
+const FILE_BOOKMARK_TAG: &str = "FILE_BM ";
+const RECENT_FILE_TAG: &str = "REC_FILE ";
 const HISTORY_TAG: &str = "HIS ";
 const REMOTE_TERMINAL_TAG: &str = "REMOTE_TERMINAL ";
 const OPEN_TAB_TAG: &str = "OPEN_TAB ";
@@ -65,7 +67,9 @@ const RUST_TARGET_ROOT_TAG: &str = "RUST_TARGET_ROOT ";
 /// site.
 pub struct LoadedState {
     pub bookmarks: Vec<PathBuf>,
-    pub recent_dirs: Vec<RecentDir>,
+    pub recent_dirs: Vec<RecentPath>,
+    pub file_bookmarks: Vec<PathBuf>,
+    pub recent_files: Vec<RecentPath>,
     pub history: Vec<HistoryItem>,
     pub remote_terminals: Vec<RemoteTerminal>,
     /// Git clone roots in search order.
@@ -101,6 +105,8 @@ impl LoadedState {
         Shared {
             bookmarks: self.bookmarks.clone(),
             recent_dirs: self.recent_dirs.clone(),
+            file_bookmarks: self.file_bookmarks.clone(),
+            recent_files: self.recent_files.clone(),
             history: self.history.clone(),
             remote_terminals: self.remote_terminals.clone(),
             clone_roots: self.clone_roots.clone(),
@@ -112,7 +118,9 @@ impl LoadedState {
 #[derive(Clone, Default)]
 pub struct Shared {
     pub bookmarks: Vec<PathBuf>,
-    pub recent_dirs: Vec<RecentDir>,
+    pub recent_dirs: Vec<RecentPath>,
+    pub file_bookmarks: Vec<PathBuf>,
+    pub recent_files: Vec<RecentPath>,
     pub history: Vec<HistoryItem>,
     pub remote_terminals: Vec<RemoteTerminal>,
     pub clone_roots: Vec<String>,
@@ -121,7 +129,9 @@ pub struct Shared {
 /// A process's own [Shared] lists, which [save] and [sync] update in place.
 pub struct Ours<'a> {
     pub bookmarks: &'a mut Vec<PathBuf>,
-    pub recent_dirs: &'a mut Vec<RecentDir>,
+    pub recent_dirs: &'a mut Vec<RecentPath>,
+    pub file_bookmarks: &'a mut Vec<PathBuf>,
+    pub recent_files: &'a mut Vec<RecentPath>,
     pub history: &'a mut Vec<HistoryItem>,
     pub remote_terminals: &'a mut Vec<RemoteTerminal>,
     pub clone_roots: &'a mut Vec<String>,
@@ -132,6 +142,8 @@ impl Ours<'_> {
         Shared {
             bookmarks: self.bookmarks.clone(),
             recent_dirs: self.recent_dirs.clone(),
+            file_bookmarks: self.file_bookmarks.clone(),
+            recent_files: self.recent_files.clone(),
             history: self.history.clone(),
             remote_terminals: self.remote_terminals.clone(),
             clone_roots: self.clone_roots.clone(),
@@ -194,13 +206,14 @@ fn merge(base: &mut Shared, ours: &mut Ours, theirs: Shared) -> bool {
     let bookmarks = merge_list(&base.bookmarks, ours.bookmarks, &theirs.bookmarks, |p| {
         p.clone()
     });
-    // Second precision, as on disk.
-    let recent_dirs = merge_list(
-        &base.recent_dirs,
-        ours.recent_dirs,
-        &theirs.recent_dirs,
-        |r| (r.path.clone(), unix_second(r.dt)),
+    let recent_dirs = merge_recent(&base.recent_dirs, ours.recent_dirs, &theirs.recent_dirs);
+    let file_bookmarks = merge_list(
+        &base.file_bookmarks,
+        ours.file_bookmarks,
+        &theirs.file_bookmarks,
+        |p| p.clone(),
     );
+    let recent_files = merge_recent(&base.recent_files, ours.recent_files, &theirs.recent_files);
     let history = merge_list(&base.history, ours.history, &theirs.history, |h| {
         (h.text.clone(), h.dir.clone(), unix_second(h.dt))
     });
@@ -227,20 +240,7 @@ fn merge(base: &mut Shared, ours: &mut Ours, theirs: Shared) -> bool {
             )
         };
 
-    // Both sides may have visited a dir or rerun a command: keep the latest.
-    if recent_dirs {
-        ours.recent_dirs.sort_by_key(|r| r.dt);
-        let mut seen = HashSet::new();
-        let keep: Vec<bool> = ours
-            .recent_dirs
-            .iter()
-            .rev()
-            .map(|r| seen.insert(r.path.clone()))
-            .collect();
-        let mut keep = keep.into_iter().rev();
-        ours.recent_dirs.retain(|_| keep.next().unwrap_or(true));
-    }
-
+    // Both sides may have rerun a command: keep the latest.
     if history {
         ours.history.sort_by_key(|h| h.dt);
         dedup_history(ours.history);
@@ -248,7 +248,34 @@ fn merge(base: &mut Shared, ours: &mut Ours, theirs: Shared) -> bool {
 
     *base = theirs;
 
-    bookmarks || recent_dirs || history || remote_terminals || clone_roots
+    bookmarks
+        || recent_dirs
+        || file_bookmarks
+        || recent_files
+        || history
+        || remote_terminals
+        || clone_roots
+}
+
+/// [merge] for a list of recent paths. Both sides may have used the same
+/// one: keeps the latest.
+fn merge_recent(base: &[RecentPath], ours: &mut Vec<RecentPath>, theirs: &[RecentPath]) -> bool {
+    // Second precision, as on disk.
+    let changed = merge_list(base, ours, theirs, |r| (r.path.clone(), unix_second(r.dt)));
+
+    if changed {
+        ours.sort_by_key(|r| r.dt);
+        let mut seen = HashSet::new();
+        let keep: Vec<bool> = ours
+            .iter()
+            .rev()
+            .map(|r| seen.insert(r.path.clone()))
+            .collect();
+        let mut keep = keep.into_iter().rev();
+        ours.retain(|_| keep.next().unwrap_or(true));
+    }
+
+    changed
 }
 
 /// [merge] for one list, its items told apart by `key`. Returns whether `ours`
@@ -342,6 +369,14 @@ fn write_state(f: &mut impl Write, ours: &Ours, gui: &GuiOnly) -> io::Result<()>
 
     for r in ours.recent_dirs.iter() {
         writeln!(f, "{RECENT_DIR_TAG}{:.0} {}", r.dt, r.path.display())?;
+    }
+
+    for bm in ours.file_bookmarks.iter() {
+        writeln!(f, "{FILE_BOOKMARK_TAG}{}", bm.display())?;
+    }
+
+    for r in ours.recent_files.iter() {
+        writeln!(f, "{RECENT_FILE_TAG}{:.0} {}", r.dt, r.path.display())?;
     }
 
     for h in ours.history.iter() {
@@ -448,6 +483,17 @@ fn unescape_field(s: &str) -> String {
     out
 }
 
+/// A REC_DIR or REC_FILE line's fields: the time, a space, then the path,
+/// which may itself contain spaces.
+fn parse_recent(fields: &str) -> Option<RecentPath> {
+    let (dt, path) = fields.trim_end().split_once(' ')?;
+
+    Some(RecentPath {
+        path: PathBuf::from(path.trim_start()),
+        dt: dt.parse().ok()?,
+    })
+}
+
 /// Read the persistent state. A missing file is not an error — it just
 /// means no saved state yet, so we return empty vecs.
 pub fn load_state(path: &Path) -> io::Result<LoadedState> {
@@ -457,6 +503,8 @@ pub fn load_state(path: &Path) -> io::Result<LoadedState> {
             return Ok(LoadedState {
                 bookmarks: Vec::new(),
                 recent_dirs: Vec::new(),
+                file_bookmarks: Vec::new(),
+                recent_files: Vec::new(),
                 history: Vec::new(),
                 remote_terminals: Vec::new(),
                 clone_roots: Vec::new(),
@@ -472,6 +520,8 @@ pub fn load_state(path: &Path) -> io::Result<LoadedState> {
 
     let mut bookmarks = Vec::new();
     let mut recent_dirs = Vec::new();
+    let mut file_bookmarks = Vec::new();
+    let mut recent_files = Vec::new();
     let mut history = Vec::new();
     let mut remote_terminals = Vec::new();
     let mut clone_roots = Vec::new();
@@ -502,20 +552,15 @@ pub fn load_state(path: &Path) -> io::Result<LoadedState> {
         }
 
         if let Some(rest) = trimmed.strip_prefix(RECENT_DIR_TAG) {
-            let rest = rest.trim_end();
-
-            // Split on the first space: token 1 is the rfc3339 dt, the rest
-            // is the path (which may itself contain spaces).
-            if let Some(space) = rest.find(' ') {
-                let (dt_str, path_str) = rest.split_at(space);
-                let path_str = path_str.trim_start();
-                if let Ok(dt) = dt_str.parse::<Timestamp>() {
-                    recent_dirs.push(RecentDir {
-                        path: PathBuf::from(path_str),
-                        dt,
-                    });
-                }
-            }
+            recent_dirs.extend(parse_recent(rest));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(FILE_BOOKMARK_TAG) {
+            file_bookmarks.push(PathBuf::from(rest.trim_end()));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(RECENT_FILE_TAG) {
+            recent_files.extend(parse_recent(rest));
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix(HISTORY_TAG) {
@@ -616,6 +661,8 @@ pub fn load_state(path: &Path) -> io::Result<LoadedState> {
     Ok(LoadedState {
         bookmarks,
         recent_dirs,
+        file_bookmarks,
+        recent_files,
         history,
         remote_terminals,
         clone_roots,

@@ -25,7 +25,7 @@ use rustyline::{
 use shell::{
     CompletionSources, DISP_PAGE_LEN, HintCache, NavState, RemoteTerminal, commands,
     complete_input, page_count, save_data,
-    state::{HistoryItem, RecentDir},
+    state::{HistoryItem, RecentPath},
 };
 
 mod key_handling;
@@ -55,7 +55,7 @@ type SharedPrinter = Arc<Mutex<Box<dyn ExternalPrinter + Send>>>;
 /// [complete_input], [shell::input_hint]), as Peregrine does.
 struct ShellHelper {
     bookmarks: Arc<Mutex<Vec<PathBuf>>>,
-    recent_dirs: Arc<Mutex<Vec<RecentDir>>>,
+    recent_dirs: Arc<Mutex<Vec<RecentPath>>>,
     clone_roots: Arc<Mutex<Vec<String>>>,
     /// The persisted command history, which suggestions are drawn from.
     history: Arc<Mutex<Vec<HistoryItem>>>,
@@ -265,6 +265,8 @@ impl ShellHelper {
             home: self.home.as_deref(),
             bookmarks: &bookmarks,
             recent_dirs: &recent_dirs,
+            // `view` and `edit` are Peregrine's.
+            files: None,
             clone_roots: &clone_roots,
             history: &history,
             remote: self.remote.load(Ordering::Relaxed),
@@ -389,9 +391,11 @@ impl Helper for ShellHelper {}
 struct BookmarkHandler {
     bookmarks: Arc<Mutex<Vec<PathBuf>>>,
     /// Held so we can write the full state file (bookmarks + recent dirs +
-    /// history + remote terminals + clone roots) in a single pass when a
-    /// bookmark is added.
-    recent_dirs: Arc<Mutex<Vec<RecentDir>>>,
+    /// file bookmarks + recent files + history + remote terminals + clone
+    /// roots) in a single pass when a bookmark is added.
+    recent_dirs: Arc<Mutex<Vec<RecentPath>>>,
+    file_bookmarks: Arc<Mutex<Vec<PathBuf>>>,
+    recent_files: Arc<Mutex<Vec<RecentPath>>>,
     history: Arc<Mutex<Vec<HistoryItem>>>,
     remote_terminals: Arc<Mutex<Vec<RemoteTerminal>>>,
     clone_roots: Arc<Mutex<Vec<String>>>,
@@ -423,10 +427,11 @@ impl ConditionalEventHandler for BookmarkHandler {
                 let msg = format!("Added a bookmark: {}\n", cwd.display());
                 list.push(cwd);
                 added = true;
-                // Lock recent_dirs, history, remote_terminals, clone_roots,
-                // saved after bookmarks — same order as State::save, so no
-                // lock-order conflicts.
+                // Lock the rest after bookmarks, in the same order as
+                // State::save, so no lock-order conflicts.
                 if let Ok(mut recent) = self.recent_dirs.lock()
+                    && let Ok(mut file_bookmarks) = self.file_bookmarks.lock()
+                    && let Ok(mut recent_files) = self.recent_files.lock()
                     && let Ok(mut history) = self.history.lock()
                     && let Ok(mut remote_terminals) = self.remote_terminals.lock()
                     && let Ok(mut clone_roots) = self.clone_roots.lock()
@@ -435,6 +440,8 @@ impl ConditionalEventHandler for BookmarkHandler {
                     let ours = save_data::Ours {
                         bookmarks: &mut list,
                         recent_dirs: &mut recent,
+                        file_bookmarks: &mut file_bookmarks,
+                        recent_files: &mut recent_files,
                         history: &mut history,
                         remote_terminals: &mut remote_terminals,
                         clone_roots: &mut clone_roots,
@@ -567,7 +574,7 @@ type ListPageState = Arc<Mutex<Option<(NavKind, usize)>>>;
 struct ShowListHandler {
     kind: NavKind,
     history: Arc<Mutex<Vec<HistoryItem>>>,
-    recent_dirs: Arc<Mutex<Vec<RecentDir>>>,
+    recent_dirs: Arc<Mutex<Vec<RecentPath>>>,
     bookmarks: Arc<Mutex<Vec<PathBuf>>>,
     remote_terminals: Arc<Mutex<Vec<RemoteTerminal>>>,
     home: Option<PathBuf>,
@@ -734,6 +741,8 @@ fn main() {
         EventHandler::Conditional(Box::new(BookmarkHandler {
             bookmarks: state.dir_bookmarks.clone(),
             recent_dirs: state.recent_dirs.clone(),
+            file_bookmarks: state.file_bookmarks.clone(),
+            recent_files: state.recent_files.clone(),
             history: state.history.clone(),
             remote_terminals: state.remote_terminals.clone(),
             clone_roots: state.clone_roots.clone(),

@@ -30,7 +30,11 @@ pub struct State {
     /// is why it lives behind an Arc<Mutex<_>>.
     pub dir_bookmarks: Arc<Mutex<Vec<PathBuf>>>,
     /// Paths we've execute commands from. Works in a similar way to bookmarks.
-    pub recent_dirs: Arc<Mutex<Vec<RecentDir>>>,
+    pub recent_dirs: Arc<Mutex<Vec<RecentPath>>>,
+    /// Files bookmarked, and lately opened, in the GUI. Unused here, but saved
+    /// with the rest.
+    pub file_bookmarks: Arc<Mutex<Vec<PathBuf>>>,
+    pub recent_files: Arc<Mutex<Vec<RecentPath>>>,
     pub remote_terminals: Arc<Mutex<Vec<RemoteTerminal>>>,
     /// Git clone roots in search order, shared with the Tab completer.
     pub clone_roots: Arc<Mutex<Vec<String>>>,
@@ -68,6 +72,8 @@ impl Default for State {
             cwd,
             dir_bookmarks: Arc::new(Mutex::new(Vec::new())),
             recent_dirs: Arc::new(Mutex::new(Vec::new())),
+            file_bookmarks: Arc::default(),
+            recent_files: Arc::default(),
             remote_terminals: Arc::new(Mutex::new(Vec::new())),
             clone_roots: Arc::new(Mutex::new(Vec::new())),
             browser_files: Arc::new(Mutex::new(Vec::new())),
@@ -153,9 +159,10 @@ impl State {
     /// Persist user-controlled state (bookmarks + recent dirs + history +
     /// remote terminals + clone roots) to the given file, taking in what the
     /// GUI or another shell saved there since. Called after every mutation of
-    /// any of them. Locks in the order bookmarks → recent_dirs → history →
-    /// remote_terminals → clone_roots → saved — keep this order consistent
-    /// across all callers to avoid lock-order deadlocks. Only
+    /// any of them. Locks in the order bookmarks → recent_dirs →
+    /// file_bookmarks → recent_files → history → remote_terminals →
+    /// clone_roots → saved — keep this order consistent across all callers to
+    /// avoid lock-order deadlocks. Only
     /// `commands::run_command` calls this (the binary's Ctrl+B handler calls
     /// `save_data::save` directly), so it's crate-private.
     pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
@@ -169,6 +176,14 @@ impl State {
             .recent_dirs
             .lock()
             .map_err(|_| poisoned("recent-dirs"))?;
+        let mut file_bookmarks = self
+            .file_bookmarks
+            .lock()
+            .map_err(|_| poisoned("file-bookmarks"))?;
+        let mut recent_files = self
+            .recent_files
+            .lock()
+            .map_err(|_| poisoned("recent-files"))?;
         let mut history = self.history.lock().map_err(|_| poisoned("history"))?;
         let mut remote_terminals = self
             .remote_terminals
@@ -183,6 +198,8 @@ impl State {
         let ours = save_data::Ours {
             bookmarks: &mut bookmarks,
             recent_dirs: &mut recent,
+            file_bookmarks: &mut file_bookmarks,
+            recent_files: &mut recent_files,
             history: &mut history,
             remote_terminals: &mut remote_terminals,
             clone_roots: &mut clone_roots,
@@ -206,6 +223,8 @@ impl State {
             cwd,
             dir_bookmarks: Arc::new(Mutex::new(loaded.bookmarks)),
             recent_dirs: Arc::new(Mutex::new(loaded.recent_dirs)),
+            file_bookmarks: Arc::new(Mutex::new(loaded.file_bookmarks)),
+            recent_files: Arc::new(Mutex::new(loaded.recent_files)),
             remote_terminals: Arc::new(Mutex::new(loaded.remote_terminals)),
             clone_roots: Arc::new(Mutex::new(loaded.clone_roots)),
             browser_files: Arc::new(Mutex::new(Vec::new())),
@@ -223,11 +242,11 @@ pub struct HistoryItem {
     pub dt: Timestamp,
 }
 
-/// One entry in the recent-directories list: a path we ran a command from,
-/// plus the time we last visited it. Lives in `save_data` so the persistence
+/// One entry in the recent-directories list, a path we ran a command from,
+/// or in the recent-files list, plus the time we last used it. Lives in `save_data` so the persistence
 /// format owns its row type; both the CLI and GUI binaries re-use it.
 #[derive(Clone)]
-pub struct RecentDir {
+pub struct RecentPath {
     pub path: PathBuf,
     pub dt: Timestamp,
 }
@@ -427,7 +446,7 @@ impl NavState {
     /// step is a no-op.
     pub fn step_cd<F>(
         &mut self,
-        recent: &[RecentDir],
+        recent: &[RecentPath],
         left: bool,
         live_input: &str,
         render_buffer: F,
@@ -494,10 +513,10 @@ impl Default for NavState {
 /// deduped and the newest entry sits at the bottom of the display. Shared by
 /// the CLI (`commands::run_command`) and the readline key handlers, hence the
 /// `Arc<Mutex<_>>` handle rather than a plain `&mut Vec`.
-pub fn record_recent_dir(recent: &Arc<Mutex<Vec<RecentDir>>>, cwd: &Path) {
+pub fn record_recent_dir(recent: &Arc<Mutex<Vec<RecentPath>>>, cwd: &Path) {
     if let Ok(mut list) = recent.lock() {
         list.retain(|r| r.path != cwd);
-        list.push(RecentDir {
+        list.push(RecentPath {
             path: cwd.to_path_buf(),
             dt: Timestamp::now(),
         });

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{HistoryItem, RecentDir, common_dirs::common_dirs, git, util};
+use crate::{HistoryItem, RecentPath, common_dirs::common_dirs, git, util};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionResult {
@@ -55,7 +55,9 @@ pub struct CompletionSources<'a> {
     pub cwd: &'a Path,
     pub home: Option<&'a Path>,
     pub bookmarks: &'a [PathBuf],
-    pub recent_dirs: &'a [RecentDir],
+    pub recent_dirs: &'a [RecentPath],
+    /// For `view` and `edit`. `None` in the CLI, which lacks them.
+    pub files: Option<SavedFiles<'a>>,
     pub clone_roots: &'a [String],
     pub history: &'a [HistoryItem],
     /// Set while commands run on an SSH remote. Local files say nothing
@@ -63,9 +65,18 @@ pub struct CompletionSources<'a> {
     pub remote: bool,
 }
 
+/// The files `view` and `edit` find by name from anywhere.
+#[derive(Clone, Copy)]
+pub struct SavedFiles<'a> {
+    pub bookmarks: &'a [PathBuf],
+    /// Most recent last.
+    pub recent: &'a [RecentPath],
+}
+
 /// Tab completion for `line` with the caret at `pos`, trying in order: `cd`
-/// paths (see [complete_cd_path]), `clone` repo URLs, explicit paths
-/// (`./script.sh`), then files and folders.
+/// paths (see [complete_cd_path]), `view` and `edit` files (see
+/// [file_candidates]), `clone` repo URLs, explicit paths (`./script.sh`), then
+/// files and folders.
 pub fn complete_input(line: &str, pos: usize, src: &CompletionSources) -> Option<CompletionResult> {
     complete_ranked(line, pos, src, DESCENDANT_TIME_BUDGET).map(|(result, _)| result)
 }
@@ -94,6 +105,12 @@ fn complete_ranked(
     {
         return Some((CompletionResult { start, candidates }, tier));
     }
+    if let Some(saved) = src.files
+        && let Some((start, arg)) = file_arg(line, pos)
+        && let Some((tier, candidates)) = file_candidates(arg, src.cwd, src.home, saved)
+    {
+        return Some((CompletionResult { start, candidates }, tier));
+    }
     // Clone roots and filenames match by prefix only.
     if let Some(result) =
         complete_clone_url(line, pos, src.clone_roots).filter(|r| !r.candidates.is_empty())
@@ -115,7 +132,8 @@ fn complete_ranked(
 }
 
 /// The greyed suggestion shown after the caret, which →, End and Ctrl+E
-/// accept, as does Enter on a `cd` line (see [HintCache::line_for_enter]).
+/// accept, as does Enter on a `cd`, `view` or `edit` line (see
+/// [HintCache::line_for_enter]).
 /// See [input_hint].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputHint {
@@ -217,9 +235,28 @@ impl HintCache {
     }
 
     /// What Enter runs in place of `line`, if anything: for a `cd` whose
-    /// argument isn't a directory as written, the suggestion's line, so Enter
-    /// goes where → then Enter would.
+    /// argument isn't a directory as written, or a `view` or `edit` whose
+    /// isn't a file, the suggestion's line, so Enter goes where → then Enter
+    /// would.
     pub fn line_for_enter(&mut self, line: &str, src: &CompletionSources) -> Option<String> {
+        if src.files.is_some()
+            && let Some((_, arg)) = file_arg(line, line.len())
+        {
+            let arg = arg.trim();
+            if src.remote
+                || arg.is_empty()
+                || util::path_from_args(src.home, src.cwd, &[], arg).is_file()
+            {
+                return None;
+            }
+
+            // A suggested folder is one to go on typing in.
+            return self
+                .get(line, line.len(), src)
+                .map(|hint| hint.line)
+                .filter(|l| file_arg(l, l.len()).is_some_and(|(_, arg)| !arg.ends_with('/')));
+        }
+
         let (_, arg) = cd_arg(line, line.len())?;
         let arg = arg.trim();
         // `cd 3` is a recent dir by number, and a remote's dirs aren't here.
@@ -248,7 +285,7 @@ pub fn complete_cd_path(
     cwd: &Path,
     home: Option<&Path>,
     bookmarks: &[PathBuf],
-    recent_dirs: &[RecentDir],
+    recent_dirs: &[RecentPath],
 ) -> Option<CompletionResult> {
     let (start, arg) = cd_arg(line, pos)?;
     let candidates = cd_candidates(
@@ -274,7 +311,7 @@ pub(crate) fn cd_completion_target(
     cwd: &Path,
     home: Option<&Path>,
     bookmarks: &[PathBuf],
-    recent_dirs: &[RecentDir],
+    recent_dirs: &[RecentPath],
 ) -> Result<Option<PathBuf>, Vec<String>> {
     let Some((tier, candidates)) = cd_candidates(
         arg,
@@ -301,6 +338,15 @@ pub(crate) fn cd_completion_target(
 /// The argument of a `cd` line, up to `pos`, and its byte offset. `None` when
 /// the line isn't a `cd` command.
 fn cd_arg(line: &str, pos: usize) -> Option<(usize, &str)> {
+    command_arg(line, pos, &["cd"])
+}
+
+/// [cd_arg], for a `view` or `edit` line.
+fn file_arg(line: &str, pos: usize) -> Option<(usize, &str)> {
+    command_arg(line, pos, &["view", "edit"])
+}
+
+fn command_arg<'a>(line: &'a str, pos: usize, commands: &[&str]) -> Option<(usize, &'a str)> {
     if pos > line.len() || !line.is_char_boundary(pos) {
         return None;
     }
@@ -310,7 +356,7 @@ fn cd_arg(line: &str, pos: usize) -> Option<(usize, &str)> {
     let leading = before.len() - trimmed.len();
 
     let i = trimmed.find(char::is_whitespace)?;
-    if &trimmed[..i] != "cd" {
+    if !commands.contains(&&trimmed[..i]) {
         return None;
     }
 
@@ -326,7 +372,7 @@ fn cd_candidates(
     cwd: &Path,
     home: Option<&Path>,
     bookmarks: &[PathBuf],
-    recent_dirs: &[RecentDir],
+    recent_dirs: &[RecentPath],
     walk_budget: Duration,
 ) -> Option<(u8, Vec<CompletionCandidate>)> {
     // Sources in priority order. Match quality ranks first, so a prefix match
@@ -372,6 +418,105 @@ fn cd_candidates(
     })
 }
 
+/// Candidates for a `view` or `edit` argument, with their match tier (see
+/// [match_tier]), or `None` when nothing matches. Match quality ranks first,
+/// as for `cd`; then a bookmarked or recent file beats one in the cwd. Only
+/// the best saved file is offered: it's the one Enter opens, and the shared
+/// prefix of several, often a distant dir, would replace what's typed.
+fn file_candidates(
+    arg: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+    saved: SavedFiles,
+) -> Option<(u8, Vec<CompletionCandidate>)> {
+    let paths = scored_paths(arg, cwd, home, false);
+    let on_disk = |tier: u8| -> Vec<CompletionCandidate> {
+        paths
+            .iter()
+            .filter(|(score, _)| match_tier(*score) == tier)
+            .map(|(_, c)| c.clone())
+            .collect()
+    };
+
+    let best = best_saved_file(arg, cwd, saved);
+    let of_saved = |tier: u8| -> Vec<CompletionCandidate> {
+        best.filter(|(t, _)| *t == tier)
+            .map(|(_, p)| saved_file_candidate(p, tier, cwd, home))
+            .into_iter()
+            .collect()
+    };
+
+    [
+        (0, of_saved(0)),
+        (0, on_disk(0)),
+        (1, of_saved(1)),
+        (1, on_disk(1)),
+        (1, of_saved(util::PATH_TIER)),
+        (2, on_disk(2)),
+    ]
+    .into_iter()
+    .find(|(_, candidates)| !candidates.is_empty())
+}
+
+/// The saved file `arg` finds (see [util::saved_file_match]). None for `~/x`,
+/// `./x` and `C:/x`, which say where they are, or for a file in the cwd.
+fn best_saved_file<'a>(arg: &str, cwd: &Path, saved: SavedFiles<'a>) -> Option<(u8, &'a Path)> {
+    if arg.is_empty() || is_explicit_path(arg) || cwd.join(arg).is_file() {
+        return None;
+    }
+
+    util::saved_file_match(saved, arg)
+}
+
+/// The candidate for the saved file at `path`, matched at `tier`. One matched
+/// by name gives way to the cwd's file of that name, as when it's typed out.
+fn saved_file_candidate(
+    path: &Path,
+    tier: u8,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> CompletionCandidate {
+    let here = path
+        .file_name()
+        .filter(|name| tier < util::PATH_TIER && cwd.join(name).is_file());
+    let replacement = match here {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => util::render_with_tilde(path, home),
+    };
+
+    CompletionCandidate {
+        display: replacement.clone(),
+        replacement,
+    }
+}
+
+/// The one file Tab would complete `view <arg>` to, or the best saved one if
+/// Tab finds only folders. Fuzzy matches don't count. `Err` with the
+/// candidates' names when there are several.
+pub(crate) fn file_completion_target(
+    arg: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+    saved: SavedFiles,
+) -> Result<Option<PathBuf>, Vec<String>> {
+    let mut files = file_candidates(arg, cwd, home, saved)
+        .filter(|(tier, _)| *tier < 2)
+        .map(|(_, candidates)| candidates)
+        .unwrap_or_default();
+    files.retain(|c| !c.replacement.ends_with('/'));
+
+    match files.as_slice() {
+        [] => Ok(best_saved_file(arg, cwd, saved).map(|(_, p)| p.to_path_buf())),
+        [only] => Ok(Some(util::path_from_args(
+            home,
+            cwd,
+            &[],
+            &only.replacement,
+        ))),
+        many => Err(many.iter().map(|c| c.display.clone()).collect()),
+    }
+}
+
 /// Complete a relative path whose first segment isn't in the cwd but names a
 /// bookmark, recent dir or standard dir, inside that directory: with
 /// `~/projects/Field Notes` bookmarked, `notes/ana` →
@@ -381,7 +526,7 @@ fn complete_under_saved_dir(
     cwd: &Path,
     home: Option<&Path>,
     bookmarks: &[PathBuf],
-    recent_dirs: &[RecentDir],
+    recent_dirs: &[RecentPath],
 ) -> Vec<(u32, CompletionCandidate)> {
     let Some(i) = arg.find(['/', '\\']) else {
         return Vec::new();
@@ -413,7 +558,7 @@ fn saved_dir_named(
     name: &str,
     home: Option<&Path>,
     bookmarks: &[PathBuf],
-    recent_dirs: &[RecentDir],
+    recent_dirs: &[RecentPath],
 ) -> Option<PathBuf> {
     // Newest first, so they win ties.
     let bookmark =
@@ -449,7 +594,7 @@ fn match_tier(score: u32) -> u8 {
 fn complete_recent_dirs(
     arg: &str,
     home: Option<&Path>,
-    recent_dirs: &[RecentDir],
+    recent_dirs: &[RecentPath],
 ) -> Vec<(u32, CompletionCandidate)> {
     let mut scored: Vec<(u32, CompletionCandidate)> = recent_dirs
         .iter()
